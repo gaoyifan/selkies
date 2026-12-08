@@ -85,14 +85,21 @@ impl VenusGpuInput {
             // SAFETY: The newly created context is current on this thread. All its GL resources
             // are private to this encoder and are reclaimed with the context.
             unsafe {
-                let gl = ffi::Gles2::load_with(|name| smithay::backend::egl::get_proc_address(name));
+                let gl =
+                    ffi::Gles2::load_with(|name| smithay::backend::egl::get_proc_address(name));
                 let program = compile_program(&gl)?;
                 let mut framebuffer = 0;
                 let mut textures = [0; 2];
                 gl.GenTextures(2, textures.as_mut_ptr());
                 gl.GenFramebuffers(1, &mut framebuffer);
                 gl.BindFramebuffer(ffi::FRAMEBUFFER, framebuffer);
-                bind_image(&gl, display, ffi::TEXTURE_EXTERNAL_OES, textures[0], &buffer)?;
+                bind_image(
+                    &gl,
+                    display,
+                    ffi::TEXTURE_EXTERNAL_OES,
+                    textures[0],
+                    &buffer,
+                )?;
                 gl.FramebufferTexture2D(
                     ffi::FRAMEBUFFER,
                     ffi::COLOR_ATTACHMENT0,
@@ -146,7 +153,9 @@ impl VenusGpuInput {
                 gl.DrawArrays(ffi::TRIANGLES, 0, 3);
                 let error = gl.GetError();
                 if error != ffi::NO_ERROR {
-                    return Err(format!("Venus GPU conversion failed with GL error {error:#x}"));
+                    return Err(format!(
+                        "Venus GPU conversion failed with GL error {error:#x}"
+                    ));
                 }
                 let fence = gl.FenceSync(ffi::SYNC_GPU_COMMANDS_COMPLETE, 0);
                 if fence.is_null() {
@@ -164,7 +173,10 @@ impl VenusGpuInput {
 }
 
 /// Use a context exclusively on this thread and release it even when a GL operation fails.
-fn in_context<T>(context: &EGLContext, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+fn in_context<T>(
+    context: &EGLContext,
+    run: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     // SAFETY: The caller owns this context and every prior use unbound it before returning.
     unsafe { context.make_current() }.map_err(|e| format!("binding the Venus EGL context: {e}"))?;
     let result = run();
@@ -208,15 +220,26 @@ unsafe fn compile_program(gl: &ffi::Gles2) -> Result<u32, String> {
     unsafe {
         let program = gl.CreateProgram();
         let mut ok = 0;
-        for (kind, source) in [(ffi::VERTEX_SHADER, VERTEX), (ffi::FRAGMENT_SHADER, FRAGMENT)] {
+        for (kind, source) in [
+            (ffi::VERTEX_SHADER, VERTEX),
+            (ffi::FRAGMENT_SHADER, FRAGMENT),
+        ] {
             let shader = gl.CreateShader(kind);
             gl.ShaderSource(shader, 1, &source.as_ptr(), std::ptr::null());
             gl.CompileShader(shader);
             gl.GetShaderiv(shader, ffi::COMPILE_STATUS, &mut ok);
             if ok == 0 {
                 let mut log = [0 as c_char; 512];
-                gl.GetShaderInfoLog(shader, log.len() as i32, std::ptr::null_mut(), log.as_mut_ptr());
-                return Err(format!("compiling the Venus shader: {}", CStr::from_ptr(log.as_ptr()).to_string_lossy()));
+                gl.GetShaderInfoLog(
+                    shader,
+                    log.len() as i32,
+                    std::ptr::null_mut(),
+                    log.as_mut_ptr(),
+                );
+                return Err(format!(
+                    "compiling the Venus shader: {}",
+                    CStr::from_ptr(log.as_ptr()).to_string_lossy()
+                ));
             }
             gl.AttachShader(program, shader);
             gl.DeleteShader(shader);

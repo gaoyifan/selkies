@@ -3664,8 +3664,15 @@ fn start_capture_on_display(
     }
 
     let mut video_encoder: Option<FrameEncoder> = None;
-    let egl_display = state.gles_renderer.as_ref().map(|r| r.egl_context().display().clone());
-    if gpu_intent && state.use_gpu && !different_gpu && let Some(display) = egl_display.as_ref() {
+    let egl_display = state
+        .gles_renderer
+        .as_ref()
+        .map(|r| r.egl_context().display().clone());
+    if gpu_intent
+        && state.use_gpu
+        && !different_gpu
+        && let Some(display) = egl_display.as_ref()
+    {
         video_encoder = encoders::select_frame_encoder(
             &mut settings,
             FrameSource::Dmabuf {

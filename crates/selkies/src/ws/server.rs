@@ -3220,8 +3220,8 @@ impl WsService {
         let Some(actual) = actual.filter(|actual| !actual.info.encoder.is_empty()) else {
             return;
         };
-        let capped = !actual.info.hardware
-            || !matches!(actual.info.encoder.as_str(), "NVENC" | "V4L2M2M");
+        let capped =
+            !actual.info.hardware || !matches!(actual.info.encoder.as_str(), "NVENC" | "V4L2M2M");
         let shared = self.pages_streaming(display_id) >= 2;
         let software = !actual.info.hardware;
         let (current, layout, deepened) = {

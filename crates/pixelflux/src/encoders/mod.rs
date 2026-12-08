@@ -56,9 +56,9 @@ pub mod tegra;
 /// behind the kernel's own interface rather than a vendor library or a render node, such as
 /// a Raspberry Pi 4, RK356x, or i.MX8M. Built everywhere, since the interface is the kernel's.
 pub mod v4l2m2m;
-mod venus_gpu;
 /// VA-API hardware sessions on a DRM render node, driven through libva directly.
 pub mod vaapi;
+mod venus_gpu;
 /// Software VP8 and VP9 through libvpx.
 pub mod vpx;
 
@@ -1837,7 +1837,9 @@ pub enum FrameSource<'a> {
         egl_display: *const c_void,
         wayland_egl: Option<&'a smithay::backend::egl::EGLDisplay>,
     },
-    Host { rgba: bool },
+    Host {
+        rgba: bool,
+    },
 }
 
 /// How many threads a software session encodes on, for its `Encoder:` line.
@@ -2145,7 +2147,10 @@ fn select_for_codec(
                 FrameSource::Host { rgba } => {
                     Some(v4l2m2m::V4l2M2mEncoder::new(codec, settings, rgba))
                 }
-                FrameSource::Dmabuf { wayland_egl: Some(display), .. } if v4l2m2m::has_venus_input() => {
+                FrameSource::Dmabuf {
+                    wayland_egl: Some(display),
+                    ..
+                } if v4l2m2m::has_venus_input() => {
                     Some(v4l2m2m::V4l2M2mEncoder::new_dmabuf(settings, display))
                 }
                 _ => None,

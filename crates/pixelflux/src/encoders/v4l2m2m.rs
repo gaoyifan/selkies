@@ -675,7 +675,10 @@ impl V4l2M2mEncoder {
     }
 
     /// Export the input queue's slot so Adreno can write directly into Venus's NV12 buffer.
-    pub(super) fn new_dmabuf(settings: &CaptureSettings, display: &EGLDisplay) -> Result<Self, String> {
+    pub(super) fn new_dmabuf(
+        settings: &CaptureSettings,
+        display: &EGLDisplay,
+    ) -> Result<Self, String> {
         let mut encoder = Self::new(settings.codec, settings, true)?;
         // struct v4l2_exportbuffer: type, index, plane, flags, fd, reserved[11].
         let mut export = [0u32; 16];
@@ -1240,7 +1243,10 @@ impl V4l2M2mEncoder {
         frame_number: u64,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
-        self.gpu_input.as_mut().ok_or("the V4L2 session takes host frames")?.convert(frame)?;
+        self.gpu_input
+            .as_mut()
+            .ok_or("the V4L2 session takes host frames")?
+            .convert(frame)?;
         self.encode_output(frame_number, force_idr)
     }
 
