@@ -56,6 +56,7 @@ pub mod tegra;
 /// behind the kernel's own interface rather than a vendor library or a render node, such as
 /// a Raspberry Pi 4, RK356x, or i.MX8M. Built everywhere, since the interface is the kernel's.
 pub mod v4l2m2m;
+mod venus_gpu;
 /// VA-API hardware sessions on a DRM render node, driven through libva directly.
 pub mod vaapi;
 /// Software VP8 and VP9 through libvpx.
@@ -1762,6 +1763,7 @@ impl FrameEncoder {
         match self {
             FrameEncoder::Nvenc(enc) => enc.encode(dmabuf, frame_number, qp, force_idr),
             FrameEncoder::Vaapi(enc) => enc.encode_dmabuf(dmabuf, frame_number, qp, force_idr),
+            FrameEncoder::V4l2m2m(enc) => enc.encode_dmabuf(dmabuf, frame_number, force_idr),
             _ => Err(format!(
                 "the {} session takes host frames",
                 self.backend_name()
@@ -1830,8 +1832,11 @@ pub fn driver_name(driver: &str) -> &str {
 /// How a session's frames arrive: Wayland dmabufs (with the EGL display NVENC imports them
 /// through), or packed host pixels in R,G,B,A (`rgba`) or B,G,R,A byte order.
 #[derive(Clone, Copy)]
-pub enum FrameSource {
-    Dmabuf { egl_display: *const c_void },
+pub enum FrameSource<'a> {
+    Dmabuf {
+        egl_display: *const c_void,
+        wayland_egl: Option<&'a smithay::backend::egl::EGLDisplay>,
+    },
     Host { rgba: bool },
 }
 
@@ -1862,7 +1867,7 @@ fn threads_desc(threads: i32) -> String {
 ///    and JPEG only past all of them. `settings.codec` names what came up.
 pub fn select_frame_encoder(
     settings: &mut CaptureSettings,
-    source: FrameSource,
+    source: FrameSource<'_>,
     prior: Option<FrameEncoder>,
     tag: &str,
 ) -> Option<FrameEncoder> {
@@ -1981,7 +1986,7 @@ pub(crate) fn engine_may_serve(settings: &CaptureSettings) -> bool {
 /// H.264 on host frames, whose software path the caller encodes itself.
 fn select_for_codec(
     settings: &mut CaptureSettings,
-    source: FrameSource,
+    source: FrameSource<'_>,
     prior: Option<FrameEncoder>,
     tag: &str,
 ) -> Option<FrameEncoder> {
@@ -2075,7 +2080,7 @@ fn select_for_codec(
                 }
             }
             let egl_display = match source {
-                FrameSource::Dmabuf { egl_display } => egl_display,
+                FrameSource::Dmabuf { egl_display, .. } => egl_display,
                 FrameSource::Host { .. } => std::ptr::null(),
             };
             match NvencEncoder::new(settings, egl_display) {
@@ -2135,11 +2140,18 @@ fn select_for_codec(
         // reached only once the two backends that do have refused. The size is checked before
         // the node is opened: a refusal here falls through to software, a refusal later would
         // leave a session that came up and produces nothing.
-        if let (Some(_), FrameSource::Host { rgba }) = (v4l2m2m::coded_fourcc(codec), source)
-            && v4l2m2m::encodes(codec, settings.width, settings.height)
-        {
-            match v4l2m2m::V4l2M2mEncoder::new(codec, settings, rgba) {
-                Ok(enc) => {
+        if v4l2m2m::encodes(codec, settings.width, settings.height) {
+            let session = match source {
+                FrameSource::Host { rgba } => {
+                    Some(v4l2m2m::V4l2M2mEncoder::new(codec, settings, rgba))
+                }
+                FrameSource::Dmabuf { wayland_egl: Some(display), .. } if v4l2m2m::has_venus_input() => {
+                    Some(v4l2m2m::V4l2M2mEncoder::new_dmabuf(settings, display))
+                }
+                _ => None,
+            };
+            match session {
+                Some(Ok(enc)) => {
                     println!(
                         "[{tag}] Encoder: V4L2M2M {} {} on a stateful M2M node.",
                         codec.display(),
@@ -2147,7 +2159,8 @@ fn select_for_codec(
                     );
                     return Some(FrameEncoder::V4l2m2m(enc));
                 }
-                Err(e) => eprintln!("[{tag}] Failed to init the V4L2 M2M encoder: {e}"),
+                Some(Err(e)) => eprintln!("[{tag}] Failed to init the V4L2 M2M encoder: {e}"),
+                None => {}
             }
         }
     } else {

@@ -2787,9 +2787,10 @@ impl WsService {
     /// back to its session default, which a viewer-driven primary capture runs on entirely.
     /// `None` for an unknown secondary.
     ///
-    /// Software, VA-API/Intel, V4L2, and Tegra streams keep one reference frame
-    /// (`video_reference_frames`) while one page streams the display; NVENC keeps its acknowledged
-    /// references for loss recovery. The cap bounds an H.264 or H.265 buffer only
+    /// Software, VA-API/Intel, and Tegra streams keep one reference frame
+    /// (`video_reference_frames`) while one page streams the display. V4L2 keeps its device's
+    /// reference depth, and NVENC keeps its acknowledged references for loss recovery.
+    /// The cap bounds an H.264 or H.265 buffer only
     /// (`pixelflux::encoders::reference_frames`): libvpx, and SVT-AV1 at a constant rate, keep
     /// their anchors under it and pin the one every client holds. A deeper buffer lets the
     /// encoder predict past a frame a page dropped (`LOST_FRAME`, a relay's thinned run) instead
@@ -2875,10 +2876,7 @@ impl WsService {
             })
         };
         populate_capture_settings(&mut cs, &settings(), &params);
-        // NVENC uses its deeper buffer and acknowledged long-term references to repair a
-        // thinned page without an IDR. Only the software and VA-API paths take the latency
-        // trade-off of one reference; an unknown hardware path follows the software fallback.
-        // A live reconfiguration keeps the policy reconciled to the encoder actually running.
+        // A live reconfiguration keeps the policy of the encoder actually running.
         if let Some((frames, software)) = current_policy {
             cs.video_reference_frames = frames;
             if software {
@@ -2892,7 +2890,7 @@ impl WsService {
                 cs.encode_node_index = -1;
                 cs.encode_node_path.clear();
             }
-            let capped = hardware.as_deref() != Some("nvenc");
+            let capped = !matches!(hardware.as_deref(), Some("nvenc" | "v4l2m2m"));
             if capped && !shared {
                 cs.video_reference_frames = 1;
             }
@@ -3190,11 +3188,9 @@ impl WsService {
         });
     }
 
-    /// Keep the one-reference WebSocket cap on every actual encoder except NVENC while one page
-    /// streams the display (`deepen_references` has the rest). The startup probe is only a
-    /// selection hint: a capture can open software for an unsupported format, or demote to it
-    /// after hardware errors. Native reference depth is structural, so a changed actual class
-    /// takes the ordinary capture restart and decoder-reset path exactly once.
+    /// Keep the one-reference WebSocket cap while one page streams the display, except on
+    /// NVENC and V4L2. The startup probe is a hint: resize and hardware errors can change the
+    /// active backend. A policy change uses the ordinary capture restart and decoder reset.
     pub(crate) async fn reconcile_reference_frames(&self, display_id: &str) {
         let reconfigure = self.reconfigure_lock.lock().await;
         let capture = self.video_capture_lock.lock().await;
@@ -3221,10 +3217,11 @@ impl WsService {
         .await
         .ok()
         .flatten();
-        let Some(actual) = actual else {
+        let Some(actual) = actual.filter(|actual| !actual.info.encoder.is_empty()) else {
             return;
         };
-        let nvenc = actual.info.hardware && actual.info.encoder == "NVENC";
+        let capped = !actual.info.hardware
+            || !matches!(actual.info.encoder.as_str(), "NVENC" | "V4L2M2M");
         let shared = self.pages_streaming(display_id) >= 2;
         let software = !actual.info.hardware;
         let (current, layout, deepened) = {
@@ -3244,7 +3241,7 @@ impl WsService {
         let kept =
             deepened && current.is_some_and(|c| c.reference_frames == 0 && c.software == software);
         let wanted = EncoderPolicy {
-            reference_frames: u32::from(!(nvenc || shared || kept)),
+            reference_frames: u32::from(capped && !shared && !kept),
             software,
         };
         if current == Some(wanted) {
@@ -3269,7 +3266,7 @@ impl WsService {
             self.start_backpressure_task(display_id);
         }
         if let Some(d) = self.st.lock().displays.get_mut(display_id) {
-            d.deepened = !nvenc && wanted.reference_frames == 0;
+            d.deepened = capped && wanted.reference_frames == 0;
             d.deepened_for_path = None;
         }
     }

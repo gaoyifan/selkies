@@ -736,6 +736,7 @@ impl GpuCapture {
         drop(self.encoder.take());
         let source = FrameSource::Dmabuf {
             egl_display: self.egl_display,
+            wayland_egl: None,
         };
         let mut settings = self.settings.clone();
         match encoders::select_frame_encoder(&mut settings, source, None, "X11") {
@@ -1111,7 +1112,7 @@ fn open(settings: &CaptureSettings) -> Option<GpuCapture> {
     let mut live = gpu.settings.clone();
     gpu.encoder = match encoders::select_frame_encoder(
         &mut live,
-        FrameSource::Dmabuf { egl_display },
+        FrameSource::Dmabuf { egl_display, wayland_egl: None },
         None,
         "X11",
     ) {

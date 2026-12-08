@@ -1569,9 +1569,8 @@ struct WlEncodeConfig {
 /// place; the thread holds the lock for one encode at a time, never across a delivery.
 struct ZeroCopySession {
     encoder: Arc<Mutex<Option<FrameEncoder>>>,
-    /// The renderer's EGL display (`FrameSource::Dmabuf`), as an address, for a rebuild after
-    /// repeated encode errors.
-    egl_display: usize,
+    /// Keep the renderer's EGL display alive for a rebuild after repeated encode errors.
+    egl_display: EGLDisplay,
 }
 
 /// What a Wayland encode thread encodes a frame from: the packed rows a readback filled, or
@@ -1991,7 +1990,8 @@ fn wayland_encode_loop<B: WlPayload>(
                                     encoders::select_frame_encoder(
                                         &mut attempt,
                                         FrameSource::Dmabuf {
-                                            egl_display: z.egl_display as *const std::ffi::c_void,
+                                            egl_display: z.egl_display.get_display_handle().handle,
+                                            wayland_egl: Some(&z.egl_display),
                                         },
                                         None,
                                         "Wayland",
@@ -3249,7 +3249,7 @@ fn bootstrap_zero_copy_pool(
     ring: Vec<(BufferObject<()>, Dmabuf)>,
     display_id: u32,
     encoder: FrameEncoder,
-    egl_display: *const std::ffi::c_void,
+    egl_display: EGLDisplay,
     host: bool,
 ) {
     let Some(deliver_tx) = cap.deliver_tx.clone() else {
@@ -3284,7 +3284,7 @@ fn bootstrap_zero_copy_pool(
         predecessor: None,
         zero_copy: Some(ZeroCopySession {
             encoder: session,
-            egl_display: egl_display as usize,
+            egl_display,
         }),
         host,
         recording_sink: cap.recording_sink.as_ref().map(Arc::downgrade),
@@ -3664,15 +3664,14 @@ fn start_capture_on_display(
     }
 
     let mut video_encoder: Option<FrameEncoder> = None;
-    if gpu_intent && state.use_gpu && !different_gpu {
-        let egl_display = state
-            .gles_renderer
-            .as_ref()
-            .map(|r| r.egl_context().display().get_display_handle().handle)
-            .unwrap_or(std::ptr::null());
+    let egl_display = state.gles_renderer.as_ref().map(|r| r.egl_context().display().clone());
+    if gpu_intent && state.use_gpu && !different_gpu && let Some(display) = egl_display.as_ref() {
         video_encoder = encoders::select_frame_encoder(
             &mut settings,
-            FrameSource::Dmabuf { egl_display },
+            FrameSource::Dmabuf {
+                egl_display: display.get_display_handle().handle,
+                wayland_egl: Some(display),
+            },
             prior_zero_copy.take(),
             "Wayland",
         );
@@ -3857,16 +3856,11 @@ fn start_capture_on_display(
     // refused to bind, leaves the capture to a readback path that still tries the GPU, as one
     // given up mid-stream does.
     let mut zero_copy_refused = false;
-    if let Some(encoder) = video_encoder {
+    if let (Some(encoder), Some(egl_display)) = (video_encoder, egl_display) {
         cap.encode_stats.n_stripes.store(1, Ordering::Relaxed);
         *cap.encode_stats.desc.lock().unwrap() = encoder_desc(&settings, Some(&encoder), true);
         set_wayland_active_codec(display_id, Some(settings.codec));
         log_stream_settings("Wayland", &settings, 1, Some(&encoder));
-        let egl_display = state
-            .gles_renderer
-            .as_ref()
-            .map(|r| r.egl_context().display().get_display_handle().handle)
-            .unwrap_or(std::ptr::null());
         let ring = if state.zero_copy_targets_refused && !host_capture {
             Err("the renderer cannot bind the zero-copy render targets")
         } else {
@@ -3906,7 +3900,11 @@ fn start_capture_on_display(
             // Host frames land in the pool as BGRA whatever the local renderer is; only
             // a GLES readback of our own compositing produces RGBA.
             state.use_gpu && !host_capture,
-            gpu_intent && (zero_copy_refused || !state.use_gpu || different_gpu),
+            gpu_intent
+                && (zero_copy_refused
+                    || !state.use_gpu
+                    || different_gpu
+                    || encoders::v4l2m2m::encodes(settings.codec, settings.width, settings.height)),
             None,
             prior_encode_join.take(),
         );

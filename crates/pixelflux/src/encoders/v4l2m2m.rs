@@ -28,8 +28,11 @@
 //!    closed and reopened to be usable again.
 
 use std::mem::size_of;
-use std::os::fd::RawFd;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::sync::OnceLock;
+
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::backend::egl::EGLDisplay;
 
 use super::codec::{
     Codec, VIDEO_HEADER_LEN, frame_type_from_key, h264_frame_type, h265_frame_type,
@@ -37,6 +40,7 @@ use super::codec::{
 };
 use super::reference::Reference;
 use super::sps::{self, ColorSignal};
+use super::venus_gpu::VenusGpuInput;
 use crate::CaptureSettings;
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
@@ -50,6 +54,7 @@ const V4L2_CAP_VIDEO_M2M: u32 = 0x0000_4000;
 /// bytes, so `AB24` is the BGRA of an X11 capture and `BGR4` is RGBA.
 const V4L2_PIX_FMT_BGRA: u32 = 0x3432_4241;
 const V4L2_PIX_FMT_RGBA: u32 = 0x3452_4742;
+const V4L2_PIX_FMT_NV12: u32 = u32::from_le_bytes(*b"NV12");
 const V4L2_PIX_FMT_H264: u32 = 0x3436_3248;
 const V4L2_PIX_FMT_HEVC: u32 = 0x4356_4548;
 const V4L2_PIX_FMT_VP8: u32 = 0x3038_5056;
@@ -75,18 +80,27 @@ const VIDIOC_REQBUFS: u64 = 0xc014_5608;
 const VIDIOC_QUERYBUF: u64 = 0xc058_5609;
 const VIDIOC_QBUF: u64 = 0xc058_560f;
 const VIDIOC_DQBUF: u64 = 0xc058_5611;
+const VIDIOC_EXPBUF: u64 = 0xc040_5610;
 const VIDIOC_STREAMON: u64 = 0x4004_5612;
 const VIDIOC_STREAMOFF: u64 = 0x4004_5613;
 const VIDIOC_S_PARM: u64 = 0xc0cc_5616;
 const VIDIOC_S_CTRL: u64 = 0xc008_561c;
 const VIDIOC_ENUM_FRAMESIZES: u64 = 0xc02c_564a;
+const VIDIOC_ENCODER_CMD: u64 = 0xc028_564d;
+const VIDIOC_S_SELECTION: u64 = 0xc040_565f;
+const V4L2_ENC_CMD_STOP: u32 = 1;
+const V4L2_BUF_FLAG_LAST: u32 = 0x0010_0000;
 
 const CID_GOP_SIZE: u32 = 0x0099_09cb;
 const CID_BITRATE_MODE: u32 = 0x0099_09ce;
 const CID_BITRATE: u32 = 0x0099_09cf;
+const CID_HEADER_MODE: u32 = 0x0099_09d8;
 const CID_REPEAT_SEQ_HEADER: u32 = 0x0099_09e2;
 const CID_FORCE_KEY_FRAME: u32 = 0x0099_09e5;
 const CID_H264_I_PERIOD: u32 = 0x0099_0a66;
+const CID_HEVC_LEVEL: u32 = 0x0099_0b68;
+const HEVC_LEVEL_5: i32 = 7;
+const HEVC_LEVEL_6: i32 = 10;
 
 /// Variable is the only rate control such a device offers; see the note at the top about what
 /// asking for constant does to the session.
@@ -95,6 +109,7 @@ const BITRATE_MODE_VBR: i32 = 0;
 const FRMSIZE_TYPE_DISCRETE: u32 = 1;
 const OUTPUT_BUFFERS: u32 = 1;
 const CAPTURE_BUFFERS: usize = 2;
+const VENUS_BUFFERS: usize = 4;
 /// Long enough for a frame the hardware is slow on, short enough that a stalled node rebuilds the
 /// session rather than holding the stream. A 1080p frame takes about 35 ms on a Pi 4.
 const FRAME_TIMEOUT_MS: i32 = 500;
@@ -312,6 +327,7 @@ struct NodeInfo {
     driver: String,
     /// The coded formats its capture queue enumerates, which is what it encodes.
     coded: Vec<u32>,
+    nv12: bool,
     min_width: u32,
     max_width: u32,
     step_width: u32,
@@ -384,6 +400,7 @@ fn frame_sizes(fd: RawFd, path: &str, coded: u32) -> Option<NodeInfo> {
         path: path.to_string(),
         driver: String::new(),
         coded: Vec::new(),
+        nv12: false,
         min_width: min_w,
         max_width: max_w,
         step_width: step_w,
@@ -426,7 +443,9 @@ fn node() -> Option<&'static NodeInfo> {
                 if coded.is_empty() {
                     return None;
                 }
-                if !enumerates(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_PIX_FMT_BGRA) {
+                let nv12 = driver_is_venus(&caps.driver)
+                    && enumerates(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_PIX_FMT_NV12);
+                if !nv12 && !enumerates(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_PIX_FMT_BGRA) {
                     return None;
                 }
                 let driver = String::from_utf8_lossy(&caps.driver)
@@ -435,6 +454,7 @@ fn node() -> Option<&'static NodeInfo> {
                 frame_sizes(fd, &path, coded[0]).map(|info| NodeInfo {
                     driver,
                     coded,
+                    nv12,
                     ..info
                 })
             })();
@@ -450,6 +470,10 @@ fn node() -> Option<&'static NodeInfo> {
         None
     })
     .as_ref()
+}
+
+fn driver_is_venus(driver: &[u8; 16]) -> bool {
+    driver.starts_with(b"qcom-venus\0")
 }
 
 /// The rates to try, in order: what the session asked for, then the ones a device that refuses
@@ -508,6 +532,11 @@ pub fn encodes(codec: Codec, width: i32, height: i32) -> bool {
     }
 }
 
+/// Venus accepts an exported NV12 buffer as the target of the GPU color conversion.
+pub(super) fn has_venus_input() -> bool {
+    node().is_some_and(|info| info.nv12)
+}
+
 /// The codecs the node encodes, for the report a caller reads before any session exists.
 pub fn served() -> Vec<Codec> {
     match node() {
@@ -527,9 +556,13 @@ pub struct V4l2M2mEncoder {
     height: i32,
     row_bytes: usize,
     bytesperline: usize,
+    plane_height: usize,
     output_size: usize,
-    output_map: *mut libc::c_void,
-    capture: [(*mut libc::c_void, usize); CAPTURE_BUFFERS],
+    output_map: (*mut libc::c_void, usize),
+    capture: Vec<(*mut libc::c_void, usize)>,
+    nv12: bool,
+    gpu_input: Option<VenusGpuInput>,
+    output_streaming: bool,
     bitrate_bps: u32,
     fps: f64,
     omit_headers: bool,
@@ -547,6 +580,8 @@ pub struct V4l2M2mEncoder {
     reorder: sps::NoReorder,
 }
 
+// SAFETY: The queue mappings belong to this session. VenusGpuInput unbinds its EGL context
+// before the encoder moves between threads.
 unsafe impl Send for V4l2M2mEncoder {}
 
 impl V4l2M2mEncoder {
@@ -584,9 +619,13 @@ impl V4l2M2mEncoder {
             height,
             row_bytes: width as usize * 4,
             bytesperline: 0,
+            plane_height: 0,
             output_size: 0,
-            output_map: libc::MAP_FAILED,
-            capture: [(libc::MAP_FAILED, 0); CAPTURE_BUFFERS],
+            output_map: (libc::MAP_FAILED, 0),
+            capture: Vec::new(),
+            nv12: info.nv12,
+            gpu_input: None,
+            output_streaming: false,
             bitrate_bps: (settings.video_bitrate_kbps.max(1) as u32).saturating_mul(1000),
             fps: settings.target_fps.max(1.0),
             omit_headers: settings.omit_stripe_headers,
@@ -635,10 +674,39 @@ impl V4l2M2mEncoder {
         Err(last)
     }
 
+    /// Export the input queue's slot so Adreno can write directly into Venus's NV12 buffer.
+    pub(super) fn new_dmabuf(settings: &CaptureSettings, display: &EGLDisplay) -> Result<Self, String> {
+        let mut encoder = Self::new(settings.codec, settings, true)?;
+        // struct v4l2_exportbuffer: type, index, plane, flags, fd, reserved[11].
+        let mut export = [0u32; 16];
+        export[0] = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+        export[3] = libc::O_CLOEXEC as u32;
+        encoder.call(VIDIOC_EXPBUF, &mut export, "EXPBUF Venus input")?;
+        // SAFETY: EXPBUF returned a new owned descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(export[4] as RawFd) };
+        encoder.gpu_input = Some(VenusGpuInput::new(
+            display,
+            fd,
+            (encoder.width, encoder.height),
+            encoder.bytesperline as u32,
+            encoder.plane_height as u32,
+        )?);
+        Ok(encoder)
+    }
+
     /// Everything about the session that a refused `STREAMON` leaves behind, so the next attempt
     /// starts on a node that carries none of it. The descriptor itself is reopened by the caller:
     /// a device that refused a parameter answers `ESRCH` to every later call on that descriptor.
     fn release(&mut self) {
+        drop(self.gpu_input.take());
+        // Venus can still access its queues if an encoding session is torn down
+        // before the firmware finishes draining.
+        if self.nv12
+            && self.output_streaming
+            && let Err(error) = self.drain()
+        {
+            eprintln!("[pixelflux] V4L2 encoder drain failed: {error}");
+        }
         let _ = self.stream(
             VIDIOC_STREAMOFF,
             V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
@@ -649,16 +717,13 @@ impl V4l2M2mEncoder {
             V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
             "STREAMOFF capture",
         );
-        if self.output_map != libc::MAP_FAILED {
-            unsafe { libc::munmap(self.output_map, self.output_size) };
-            self.output_map = libc::MAP_FAILED;
+        self.output_streaming = false;
+        if self.output_map.0 != libc::MAP_FAILED {
+            unsafe { libc::munmap(self.output_map.0, self.output_map.1) };
+            self.output_map = (libc::MAP_FAILED, 0);
         }
-        for slot in 0..CAPTURE_BUFFERS {
-            let (map, length) = self.capture[slot];
-            if map != libc::MAP_FAILED {
-                unsafe { libc::munmap(map, length) };
-                self.capture[slot] = (libc::MAP_FAILED, 0);
-            }
+        for (map, length) in self.capture.drain(..) {
+            unsafe { libc::munmap(map, length) };
         }
         if self.fd >= 0 {
             unsafe { libc::close(self.fd) };
@@ -667,19 +732,43 @@ impl V4l2M2mEncoder {
     }
 
     fn setup(&mut self, settings: &CaptureSettings, rgba: bool) -> Result<(), String> {
-        let input = input_format(rgba);
+        let mut capture_format = empty_format(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+        capture_format.pix_mp.width = self.width as u32;
+        capture_format.pix_mp.height = self.height as u32;
+        capture_format.pix_mp.pixelformat = self.coded;
+        capture_format.pix_mp.plane_fmt[0].sizeimage = (self.width * self.height) as u32;
+        if self.nv12 {
+            self.call(VIDIOC_S_FMT, &mut capture_format, "S_FMT capture")?;
+        }
         let mut output_format = empty_format(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
         output_format.pix_mp.width = self.width as u32;
         output_format.pix_mp.height = self.height as u32;
-        output_format.pix_mp.pixelformat = input;
-        output_format.pix_mp.plane_fmt[0].bytesperline = self.row_bytes as u32;
-        output_format.pix_mp.plane_fmt[0].sizeimage =
-            (self.row_bytes * self.height as usize) as u32;
+        if self.nv12 {
+            output_format.pix_mp.pixelformat = V4L2_PIX_FMT_NV12;
+            output_format.pix_mp.colorspace = 3; // V4L2_COLORSPACE_REC709
+            output_format.pix_mp.plane_fmt[0].bytesperline = self.width as u32;
+        } else {
+            output_format.pix_mp.pixelformat = input_format(rgba);
+            output_format.pix_mp.plane_fmt[0].bytesperline = self.row_bytes as u32;
+            output_format.pix_mp.plane_fmt[0].sizeimage =
+                (self.row_bytes * self.height as usize) as u32;
+        }
         self.call(VIDIOC_S_FMT, &mut output_format, "S_FMT output")?;
         self.bytesperline = output_format.pix_mp.plane_fmt[0].bytesperline as usize;
+        self.plane_height = output_format.pix_mp.height as usize;
         self.output_size = output_format.pix_mp.plane_fmt[0].sizeimage as usize;
-        if self.bytesperline < self.row_bytes
-            || self.output_size < self.bytesperline * self.height as usize
+        let (row_bytes, rows) = if self.nv12 {
+            (
+                self.width as usize,
+                self.plane_height + self.height as usize / 2,
+            )
+        } else {
+            (self.row_bytes, self.height as usize)
+        };
+        if output_format.pix_mp.num_planes != 1
+            || self.bytesperline < row_bytes
+            || self.plane_height < self.height as usize
+            || self.output_size < self.bytesperline * rows
         {
             return Err(format!(
                 "the node offered {} bytes per line and {} per frame for {}x{}",
@@ -687,15 +776,21 @@ impl V4l2M2mEncoder {
             ));
         }
 
-        let mut capture_format = empty_format(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-        capture_format.pix_mp.width = self.width as u32;
-        capture_format.pix_mp.height = self.height as u32;
-        capture_format.pix_mp.pixelformat = self.coded;
-        capture_format.pix_mp.plane_fmt[0].sizeimage =
-            ((self.width * self.height) as u32).max(2 << 20);
-        self.call(VIDIOC_S_FMT, &mut capture_format, "S_FMT capture")?;
+        if !self.nv12 {
+            capture_format.pix_mp.plane_fmt[0].sizeimage =
+                ((self.width * self.height) as u32).max(2 << 20);
+            self.call(VIDIOC_S_FMT, &mut capture_format, "S_FMT capture")?;
+        }
 
         self.set_frame_rate(self.fps)?;
+        if self.nv12 {
+            // V4L2_SEL_TGT_CROP: Venus returns an aligned height for its NV12 planes.
+            let mut selection = [0u32; 16];
+            selection[0] = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+            selection[5] = self.width as u32;
+            selection[6] = self.height as u32;
+            self.call(VIDIOC_S_SELECTION, &mut selection, "S_SELECTION crop")?;
+        }
         let seconds = if settings.keyframe_interval_s > 0.0 {
             settings.keyframe_interval_s
         } else {
@@ -704,20 +799,51 @@ impl V4l2M2mEncoder {
         let keyframe = ((self.fps * seconds) as i32).clamp(1, 600);
         self.set_control(CID_BITRATE_MODE, BITRATE_MODE_VBR, "rate control mode")?;
         self.set_control(CID_BITRATE, self.bitrate_bps as i32, "bitrate")?;
-        self.set_control(
-            CID_REPEAT_SEQ_HEADER,
-            1,
-            "sequence header with every key frame",
-        )?;
+        if self.nv12 {
+            self.set_control(CID_HEADER_MODE, 1, "header joined to first frame")?;
+            if self.codec == Codec::H265 {
+                // Venus defaults to Level 1 even for UHD. Use the coded picture size,
+                // including any padding, to choose a level before starting the session.
+                let samples = capture_format.pix_mp.width * capture_format.pix_mp.height;
+                let level = if samples <= 8_912_896 {
+                    HEVC_LEVEL_5
+                } else {
+                    HEVC_LEVEL_6
+                };
+                self.set_control(CID_HEVC_LEVEL, level, "HEVC level")?;
+            }
+        } else {
+            self.set_control(
+                CID_REPEAT_SEQ_HEADER,
+                1,
+                "sequence header with every key frame",
+            )?;
+        }
         self.set_control(CID_H264_I_PERIOD, keyframe, "key frame period")?;
         self.set_control(CID_GOP_SIZE, keyframe, "GOP size")?;
 
-        self.request_buffers(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, OUTPUT_BUFFERS)?;
-        self.request_buffers(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, CAPTURE_BUFFERS as u32)?;
-        self.output_map = self.map_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0)?.0;
-        for index in 0..CAPTURE_BUFFERS {
-            self.capture[index] =
-                self.map_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, index as u32)?;
+        let capture_buffers = if self.nv12 {
+            VENUS_BUFFERS
+        } else {
+            CAPTURE_BUFFERS
+        };
+        let output_buffers = if self.nv12 {
+            VENUS_BUFFERS as u32
+        } else {
+            OUTPUT_BUFFERS
+        };
+        self.request_buffers(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, output_buffers)?;
+        self.request_buffers(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, capture_buffers as u32)?;
+        self.output_map = self.map_buffer(V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, 0)?;
+        if self.output_map.1 < self.output_size {
+            return Err("the mapped output buffer is smaller than the negotiated format".into());
+        }
+        for index in 0..capture_buffers {
+            self.capture
+                .push(self.map_buffer(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, index as u32)?);
+        }
+        for index in 0..capture_buffers {
+            self.queue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, index as u32, 0)?;
         }
 
         self.stream(
@@ -725,13 +851,8 @@ impl V4l2M2mEncoder {
             V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
             "STREAMON capture",
         )?;
-        self.stream(
-            VIDIOC_STREAMON,
-            V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-            "STREAMON output",
-        )?;
-        for index in 0..CAPTURE_BUFFERS {
-            self.queue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, index as u32, 0)?;
+        if !self.nv12 {
+            self.start_output()?;
         }
         Ok(())
     }
@@ -809,21 +930,36 @@ impl V4l2M2mEncoder {
         Ok((map, length))
     }
 
+    /// Queue a buffer. Venus rate control needs the monotonic arrival time of each input.
     fn queue(&self, type_: u32, index: u32, bytesused: u32) -> Result<(), String> {
         let mut planes = [Plane::default(); 1];
         planes[0].bytesused = bytesused;
+        planes[0].length = if type_ == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE {
+            self.output_map.1 as u32
+        } else {
+            self.capture[index as usize].1 as u32
+        };
         let mut buffer = Buffer {
             index,
             type_,
+            field: if type_ == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE {
+                V4L2_FIELD_NONE
+            } else {
+                0
+            },
             memory: V4L2_MEMORY_MMAP,
             m: planes.as_mut_ptr() as u64,
             length: 1,
             ..Default::default()
         };
+        if self.nv12 && type_ == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE {
+            let usec = crate::wayland::host::now_ns() / 1_000;
+            buffer.timestamp = [usec / 1_000_000, usec % 1_000_000];
+        }
         self.call(VIDIOC_QBUF, &mut buffer, "QBUF")
     }
 
-    fn dequeue(&self, type_: u32) -> Result<(u32, usize), String> {
+    fn dequeue(&self, type_: u32) -> Result<(u32, usize, u32), String> {
         let mut planes = [Plane::default(); 1];
         let mut buffer = Buffer {
             type_,
@@ -833,12 +969,36 @@ impl V4l2M2mEncoder {
             ..Default::default()
         };
         self.call(VIDIOC_DQBUF, &mut buffer, "DQBUF")?;
-        Ok((buffer.index, planes[0].bytesused as usize))
+        Ok((buffer.index, planes[0].bytesused as usize, buffer.flags))
+    }
+
+    fn drain(&self) -> Result<(), String> {
+        let mut command = [0u32; 10];
+        command[0] = V4L2_ENC_CMD_STOP;
+        self.call(VIDIOC_ENCODER_CMD, &mut command, "ENCODER_CMD stop")?;
+        loop {
+            self.wait_for_frame()?;
+            let (_, _, flags) = self.dequeue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)?;
+            if flags & V4L2_BUF_FLAG_LAST != 0 {
+                return Ok(());
+            }
+        }
     }
 
     fn stream(&self, request: u64, type_: u32, what: &str) -> Result<(), String> {
         let mut argument = type_ as i32;
         self.call(request, &mut argument, what)
+    }
+
+    /// Venus needs its first input queued before starting the output stream.
+    fn start_output(&mut self) -> Result<(), String> {
+        self.stream(
+            VIDIOC_STREAMON,
+            V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
+            "STREAMON output",
+        )?;
+        self.output_streaming = true;
+        Ok(())
     }
 
     /// Wait for the access unit of the frame just queued. The node is opened blocking, so this
@@ -863,13 +1023,33 @@ impl V4l2M2mEncoder {
         }
     }
 
-    fn fill_output(&self, pixels: &[u8], stride: usize) -> Result<(), String> {
+    fn fill_output(&self, pixels: &[u8], stride: usize, rgba: bool) -> Result<(), String> {
         let height = self.height as usize;
         let needed = stride * (height - 1) + self.row_bytes;
         if stride < self.row_bytes || pixels.len() < needed {
             return Err("input buffer too small".into());
         }
-        let destination = self.output_map as *mut u8;
+        let destination = self.output_map.0 as *mut u8;
+        if self.nv12 {
+            if pixels.len() < stride * height {
+                return Err("input buffer is missing row padding".into());
+            }
+            // SAFETY: setup verified the active luma and chroma rows fit the mapped output.
+            let buffer = unsafe { std::slice::from_raw_parts_mut(destination, self.output_size) };
+            let (y, uv) = buffer.split_at_mut(self.bytesperline * self.plane_height);
+            return super::software::convert_to_nv12_mt(
+                pixels,
+                stride as u32,
+                self.width as usize,
+                height,
+                rgba,
+                y,
+                uv,
+                (self.bytesperline, self.bytesperline),
+                2,
+            )
+            .map_err(|error| format!("RGB to NV12 conversion failed: {error:?}"));
+        }
         if stride == self.bytesperline {
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -1044,12 +1224,28 @@ impl V4l2M2mEncoder {
         &mut self,
         pixels: &[u8],
         stride: usize,
-        _rgba: bool,
+        rgba: bool,
         frame_number: u64,
         _qp: u32,
         force_idr: bool,
     ) -> Result<Vec<u8>, String> {
-        self.fill_output(pixels, stride)?;
+        self.fill_output(pixels, stride, rgba)?;
+        self.encode_output(frame_number, force_idr)
+    }
+
+    /// Convert a compositor buffer directly into the mapped queue slot on the GPU.
+    pub(super) fn encode_dmabuf(
+        &mut self,
+        frame: &Dmabuf,
+        frame_number: u64,
+        force_idr: bool,
+    ) -> Result<Vec<u8>, String> {
+        self.gpu_input.as_mut().ok_or("the V4L2 session takes host frames")?.convert(frame)?;
+        self.encode_output(frame_number, force_idr)
+    }
+
+    /// Submit the already prepared V4L2 input buffer and collect its access unit.
+    fn encode_output(&mut self, frame_number: u64, force_idr: bool) -> Result<Vec<u8>, String> {
         if force_idr {
             self.set_control(CID_FORCE_KEY_FRAME, 1, "force key frame")?;
         }
@@ -1058,13 +1254,21 @@ impl V4l2M2mEncoder {
             0,
             self.output_size as u32,
         )?;
+        if !self.output_streaming {
+            self.start_output()?;
+        }
         self.wait_for_frame()?;
-        let (index, length) = self.dequeue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)?;
+        let (index, length, _) = self.dequeue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)?;
         let slot = index as usize;
-        if slot >= CAPTURE_BUFFERS {
+        if slot >= self.capture.len() {
             return Err(format!("the node returned capture buffer {slot}"));
         }
-        let (data, _) = self.capture[slot];
+        let (data, capacity) = self.capture[slot];
+        if length > capacity {
+            return Err(format!(
+                "capture buffer {slot} returned {length} of {capacity} bytes"
+            ));
+        }
         let unit = unsafe { std::slice::from_raw_parts(data as *const u8, length) };
         let out = self.frame(unit, frame_number);
         self.queue(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, index, 0)?;
@@ -1097,27 +1301,7 @@ impl V4l2M2mEncoder {
 
 impl Drop for V4l2M2mEncoder {
     fn drop(&mut self) {
-        let _ = self.stream(
-            VIDIOC_STREAMOFF,
-            V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
-            "STREAMOFF output",
-        );
-        let _ = self.stream(
-            VIDIOC_STREAMOFF,
-            V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
-            "STREAMOFF capture",
-        );
-        if self.output_map != libc::MAP_FAILED {
-            unsafe { libc::munmap(self.output_map, self.output_size) };
-        }
-        for (map, length) in self.capture {
-            if map != libc::MAP_FAILED {
-                unsafe { libc::munmap(map, length) };
-            }
-        }
-        if self.fd >= 0 {
-            unsafe { libc::close(self.fd) };
-        }
+        self.release();
     }
 }
 
@@ -1137,9 +1321,13 @@ mod tests {
             height: 720,
             row_bytes: 1280 * 4,
             bytesperline: 0,
+            plane_height: 0,
             output_size: 0,
-            output_map: libc::MAP_FAILED,
-            capture: [(libc::MAP_FAILED, 0); CAPTURE_BUFFERS],
+            output_map: (libc::MAP_FAILED, 0),
+            capture: Vec::new(),
+            nv12: false,
+            gpu_input: None,
+            output_streaming: false,
             bitrate_bps: 8_000_000,
             fps: 30.0,
             omit_headers: true,
