@@ -9,8 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-// The database is curated continuously, so a build takes its branch's newest
-// commit rather than a pinned one, and checks the file it downloads against a
+// Online builds take the database branch's newest commit and check the download against a
 // second copy of it at that commit: the two come over separate requests to
 // separate hosts and must agree, compared by SHA-256. The second copy is the
 // one GitHub's API serves. Where the API refuses, as it does an address that
@@ -172,7 +171,12 @@ async function archivedCopy(commit: string): Promise<Buffer> {
   throw new Error(`${url} holds no ${DB_FILE}`);
 }
 
-async function main() {
+/** Read a supplied database for offline builds, or download and verify the current database. */
+async function loadDatabase(): Promise<string | undefined> {
+  const filename = process.env.SELKIES_GAMEPAD_DB;
+  if (filename !== undefined) {
+    return fs.readFileSync(filename, 'utf8');
+  }
   const token = githubToken();
   const headers = { Accept: 'application/vnd.github+json', ...(token ? { Authorization: `Bearer ${token}` } : {}) };
 
@@ -215,9 +219,14 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  const fileContent = body.toString('utf8');
   console.log(`Fetched controller DB at ${commit} (sha256 ${digest}, the same as ${referenceName}).`);
-  
+  return body.toString('utf8');
+}
+
+/** Convert the SDL database into one browser mapping file per controller and platform. */
+async function main() {
+  const fileContent = await loadDatabase();
+  if (fileContent === undefined) return;
   console.log('Starting conversion...');
 
   // Clean before writing: stale mappings from an older SDL DB revision must not
