@@ -504,9 +504,8 @@ fn known_conversion(driver: &str) -> Option<ColorSignal> {
 
 /// What the session has learned about the color its device produces.
 enum Color {
-    /// No access unit has come back yet, and nothing is on record for this device either, so
-    /// what the stream will say is not known until one arrives.
-    Unknown,
+    /// Report the device's known conversion until its first H.264 sequence parameter set.
+    Pending(Option<ColorSignal>),
     /// The device declares its own color, whatever it is, and the stream is left alone.
     Declared(ColorSignal),
     /// The device declares nothing and its conversion is on record, so every sequence parameter
@@ -551,10 +550,8 @@ pub fn served() -> Vec<Codec> {
 pub struct V4l2M2mEncoder {
     fd: RawFd,
     codec: Codec,
-    coded: u32,
     width: i32,
     height: i32,
-    row_bytes: usize,
     bytesperline: usize,
     plane_height: usize,
     output_size: usize,
@@ -567,13 +564,9 @@ pub struct V4l2M2mEncoder {
     fps: f64,
     omit_headers: bool,
     color: Color,
-    /// What to declare when the device declares nothing, or `None` for a device off the record.
-    fallback: Option<ColorSignal>,
     /// A sequence parameter set arrives with every key frame and is identical each time, so it is
     /// written once and matched by bytes after that.
     written_sps: Option<(Vec<u8>, Vec<u8>)>,
-    /// Whether the first access unit has settled what the stream says.
-    decided: bool,
     /// The reorder bound every H.264 set is held to. The session queues one frame and waits for
     /// its unit before the next, so pictures leave in the order they are shown whatever the
     /// device's picture order count: a device that reordered would wait for a frame never queued.
@@ -614,10 +607,8 @@ impl V4l2M2mEncoder {
         let mut encoder = Self {
             fd,
             codec,
-            coded,
             width,
             height,
-            row_bytes: width as usize * 4,
             bytesperline: 0,
             plane_height: 0,
             output_size: 0,
@@ -629,16 +620,8 @@ impl V4l2M2mEncoder {
             bitrate_bps: (settings.video_bitrate_kbps.max(1) as u32).saturating_mul(1000),
             fps: settings.target_fps.max(1.0),
             omit_headers: settings.omit_stripe_headers,
-            // A device on record is described from the start rather than from its first access
-            // unit: the session line is printed before a frame exists, and a line saying limited
-            // range while the stream will say full is a line that misleads whoever reads it.
-            color: match known_conversion(&info.driver) {
-                Some(signal) => Color::Writing(signal),
-                None => Color::Unknown,
-            },
-            fallback: known_conversion(&info.driver),
+            color: Color::Pending(known_conversion(&info.driver)),
             written_sps: None,
-            decided: false,
             reorder: sps::NoReorder::new("The M2M encoder", true),
         };
         // A device answers "not at that rate" only by refusing, and only once the port is
@@ -649,7 +632,7 @@ impl V4l2M2mEncoder {
         let mut last = String::new();
         for rate in fallback_rates(settings.target_fps.max(1.0)) {
             encoder.fps = rate;
-            match encoder.setup(settings, rgba) {
+            match encoder.setup(settings, coded, rgba) {
                 Ok(()) => {
                     if rate < settings.target_fps.max(1.0) {
                         println!(
@@ -734,11 +717,12 @@ impl V4l2M2mEncoder {
         }
     }
 
-    fn setup(&mut self, settings: &CaptureSettings, rgba: bool) -> Result<(), String> {
+    fn setup(&mut self, settings: &CaptureSettings, coded: u32, rgba: bool) -> Result<(), String> {
+        let packed_row_bytes = self.width as usize * 4;
         let mut capture_format = empty_format(V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
         capture_format.pix_mp.width = self.width as u32;
         capture_format.pix_mp.height = self.height as u32;
-        capture_format.pix_mp.pixelformat = self.coded;
+        capture_format.pix_mp.pixelformat = coded;
         capture_format.pix_mp.plane_fmt[0].sizeimage = (self.width * self.height) as u32;
         if self.nv12 {
             self.call(VIDIOC_S_FMT, &mut capture_format, "S_FMT capture")?;
@@ -752,9 +736,9 @@ impl V4l2M2mEncoder {
             output_format.pix_mp.plane_fmt[0].bytesperline = self.width as u32;
         } else {
             output_format.pix_mp.pixelformat = input_format(rgba);
-            output_format.pix_mp.plane_fmt[0].bytesperline = self.row_bytes as u32;
+            output_format.pix_mp.plane_fmt[0].bytesperline = packed_row_bytes as u32;
             output_format.pix_mp.plane_fmt[0].sizeimage =
-                (self.row_bytes * self.height as usize) as u32;
+                (packed_row_bytes * self.height as usize) as u32;
         }
         self.call(VIDIOC_S_FMT, &mut output_format, "S_FMT output")?;
         self.bytesperline = output_format.pix_mp.plane_fmt[0].bytesperline as usize;
@@ -766,7 +750,7 @@ impl V4l2M2mEncoder {
                 self.plane_height + self.height as usize / 2,
             )
         } else {
-            (self.row_bytes, self.height as usize)
+            (packed_row_bytes, self.height as usize)
         };
         if output_format.pix_mp.num_planes != 1
             || self.bytesperline < row_bytes
@@ -1028,8 +1012,9 @@ impl V4l2M2mEncoder {
 
     fn fill_output(&self, pixels: &[u8], stride: usize, rgba: bool) -> Result<(), String> {
         let height = self.height as usize;
-        let needed = stride * (height - 1) + self.row_bytes;
-        if stride < self.row_bytes || pixels.len() < needed {
+        let row_bytes = self.width as usize * 4;
+        let needed = stride * (height - 1) + row_bytes;
+        if stride < row_bytes || pixels.len() < needed {
             return Err("input buffer too small".into());
         }
         let destination = self.output_map.0 as *mut u8;
@@ -1068,7 +1053,7 @@ impl V4l2M2mEncoder {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_ptr().add(row * stride),
                     destination.add(row * self.bytesperline),
-                    self.row_bytes,
+                    row_bytes,
                 );
             }
         }
@@ -1095,11 +1080,12 @@ impl V4l2M2mEncoder {
         false
     }
 
-    /// What the stream says about its color, once an access unit has settled it.
+    /// The stream's color, using the device's known conversion until the first H.264 set.
     fn signal(&self) -> Option<ColorSignal> {
         match self.color {
+            Color::Pending(signal) => signal,
             Color::Declared(signal) | Color::Writing(signal) => Some(signal),
-            Color::Unknown | Color::Untagged => None,
+            Color::Untagged => None,
         }
     }
 
@@ -1130,8 +1116,7 @@ impl V4l2M2mEncoder {
         if sets.is_empty() {
             return None;
         }
-        if !self.decided {
-            self.decided = true;
+        if let Color::Pending(fallback) = self.color {
             let (start, end) = sets[0];
             self.color = match sps::read_color(&unit[start..end]) {
                 Some(signal) => {
@@ -1142,7 +1127,7 @@ impl V4l2M2mEncoder {
                     );
                     Color::Declared(signal)
                 }
-                None => match self.fallback {
+                None => match fallback {
                     Some(signal) => {
                         println!(
                             "[pixelflux] The M2M encoder declares no color; writing matrix {}, {} range into its headers.",
@@ -1322,10 +1307,8 @@ mod tests {
         V4l2M2mEncoder {
             fd: -1,
             codec,
-            coded: coded_fourcc(codec).unwrap_or(0),
             width: 1280,
             height: 720,
-            row_bytes: 1280 * 4,
             bytesperline: 0,
             plane_height: 0,
             output_size: 0,
@@ -1337,13 +1320,8 @@ mod tests {
             bitrate_bps: 8_000_000,
             fps: 30.0,
             omit_headers: true,
-            color: match known_conversion(driver) {
-                Some(signal) => Color::Writing(signal),
-                None => Color::Unknown,
-            },
-            fallback: known_conversion(driver),
+            color: Color::Pending(known_conversion(driver)),
             written_sps: None,
-            decided: false,
             reorder: sps::NoReorder::new("The M2M encoder", true),
         }
     }
@@ -1402,6 +1380,7 @@ mod tests {
     #[test]
     fn the_pi_color_and_the_bound_are_written_together() {
         let mut session = stand_in(Codec::H264, "bcm2835-codec");
+        assert!(session.is_full_range());
         let tagged = first_set(
             &session
                 .tag_sequence(&unit(PI4_SPS))
@@ -1469,6 +1448,7 @@ mod tests {
             path: "/dev/videoX".to_string(),
             driver: "test".to_string(),
             coded: vec![V4L2_PIX_FMT_H264],
+            nv12: false,
             min_width: min,
             max_width: max,
             step_width: step,

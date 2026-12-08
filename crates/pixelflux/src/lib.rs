@@ -3663,17 +3663,15 @@ fn start_capture_on_display(
         }
     }
 
-    let mut video_encoder: Option<FrameEncoder> = None;
-    let egl_display = state
-        .gles_renderer
-        .as_ref()
-        .map(|r| r.egl_context().display().clone());
-    if gpu_intent
+    let zero_copy = if gpu_intent
         && state.use_gpu
         && !different_gpu
-        && let Some(display) = egl_display.as_ref()
+        && let Some(display) = state
+            .gles_renderer
+            .as_ref()
+            .map(|renderer| renderer.egl_context().display())
     {
-        video_encoder = encoders::select_frame_encoder(
+        if let Some(encoder) = encoders::select_frame_encoder(
             &mut settings,
             FrameSource::Dmabuf {
                 egl_display: display.get_display_handle().handle,
@@ -3681,8 +3679,9 @@ fn start_capture_on_display(
             },
             prior_zero_copy.take(),
             "Wayland",
-        );
-        if video_encoder.is_none() {
+        ) {
+            Some((encoder, display.clone()))
+        } else {
             set_wayland_capture_err(
                 display_id,
                 Some(format!(
@@ -3690,8 +3689,11 @@ fn start_capture_on_display(
                     settings.codec.display()
                 )),
             );
+            None
         }
-    }
+    } else {
+        None
+    };
     drop(prior_zero_copy);
 
     let rendered = if state.use_gpu {
@@ -3699,8 +3701,8 @@ fn start_capture_on_display(
     } else {
         "rendered in software (Pixman)".to_string()
     };
-    match video_encoder.as_ref() {
-        Some(enc) => {
+    match &zero_copy {
+        Some((enc, _)) => {
             report::capture("dmabuf", true);
             println!(
                 "[Wayland] Zero-copy capture: output {display_id} {}x{} {rendered}, encoded in place on {}.",
@@ -3744,7 +3746,7 @@ fn start_capture_on_display(
             display_id,
             settings.width,
             settings.height,
-            video_encoder.is_some(),
+            zero_copy.is_some(),
             settings.capture_cursor,
             settings.target_fps,
         );
@@ -3800,7 +3802,9 @@ fn start_capture_on_display(
         deliver_discard: None,
         encode_pool: None,
         encode_join: None,
-        encode_controls: Arc::new(WlEncodeControls::new(video_encoder.as_ref())),
+        encode_controls: Arc::new(WlEncodeControls::new(
+            zero_copy.as_ref().map(|(encoder, _)| encoder),
+        )),
         encode_stats: Arc::new(WlEncodeStats::new()),
         report: stream_report.clone(),
         pool_last_render: Vec::new(),
@@ -3863,7 +3867,7 @@ fn start_capture_on_display(
     // refused to bind, leaves the capture to a readback path that still tries the GPU, as one
     // given up mid-stream does.
     let mut zero_copy_refused = false;
-    if let (Some(encoder), Some(egl_display)) = (video_encoder, egl_display) {
+    if let Some((encoder, egl_display)) = zero_copy {
         cap.encode_stats.n_stripes.store(1, Ordering::Relaxed);
         *cap.encode_stats.desc.lock().unwrap() = encoder_desc(&settings, Some(&encoder), true);
         set_wayland_active_codec(display_id, Some(settings.codec));
